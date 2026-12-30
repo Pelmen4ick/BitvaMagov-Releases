@@ -51,30 +51,54 @@ jobs:
             exit 1
           fi
 
-          mkdir -p seed_unpacked core
+          mkdir -p seed_unpacked core-unpacked updater-unpacked
           unzip -q "${bundles[0]}" -d seed_unpacked
 
+          # Accept either supported source bundle layout:
+          # 1) a Core .tar.xz and a direct updater project,
+          # 2) a full Core source ZIP and a separate updater source ZIP.
           mapfile -t core_archives < <(find seed_unpacked -type f -name 'BitvaMagovCore-*.tar.xz' | sort)
-          if [ "${#core_archives[@]}" -ne 1 ]; then
-            echo "Expected exactly one BitvaMagovCore source tar.xz. Found: ${#core_archives[@]}"
-            printf '%s\n' "${core_archives[@]}"
+          mapfile -t core_zips < <(find seed_unpacked -type f -name 'BitvaMagovCore_*_FULL_SOURCE*.zip' | sort)
+
+          if [ "${#core_archives[@]}" -eq 1 ] && [ "${#core_zips[@]}" -eq 0 ]; then
+            tar -xJf "${core_archives[0]}" -C core-unpacked
+            CORE_ROOT="core-unpacked"
+          elif [ "${#core_zips[@]}" -eq 1 ] && [ "${#core_archives[@]}" -eq 0 ]; then
+            unzip -q "${core_zips[0]}" -d core-unpacked
+            CORE_ROOT="$(dirname "$(find core-unpacked -type f -name gradle.properties -print -quit)")"
+          else
+            echo "Expected exactly one supported Core source archive. tar.xz=${#core_archives[@]}, source ZIP=${#core_zips[@]}"
             exit 1
           fi
-          tar -xJf "${core_archives[0]}" -C core
 
-          VERSION="$(sed -n 's/^mod_version=//p' core/gradle.properties | head -n1 | tr -d '\r')"
-          MC_VERSION="$(sed -n 's/^minecraft_version=//p' core/gradle.properties | head -n1 | tr -d '\r')"
-          NEO_VERSION="$(sed -n 's/^neo_version=//p' core/gradle.properties | head -n1 | tr -d '\r')"
+          test -n "$CORE_ROOT"
+          test -f "$CORE_ROOT/gradle.properties"
+          test -f "$CORE_ROOT/build.gradle"
+          test -d "$CORE_ROOT/src/main/java"
+
+          # Updater can be included as source files or as a separate ZIP.
+          UPDATER_PROJECT="$(find seed_unpacked -type f -name 'BitvaMagovUpdater.csproj' -print -quit || true)"
+          if [ -z "$UPDATER_PROJECT" ]; then
+            mapfile -t updater_zips < <(find seed_unpacked -type f -name 'BitvaMagovUpdater-source.zip' | sort)
+            if [ "${#updater_zips[@]}" -ne 1 ]; then
+              echo "Expected one updater source ZIP or a direct .csproj. Found updater ZIPs: ${#updater_zips[@]}"
+              exit 1
+            fi
+            unzip -q "${updater_zips[0]}" -d updater-unpacked
+            UPDATER_PROJECT="$(find updater-unpacked -type f -name 'BitvaMagovUpdater.csproj' -print -quit)"
+          fi
+          test -n "$UPDATER_PROJECT"
+          test -f "$UPDATER_PROJECT"
+
+          VERSION="$(sed -n 's/^mod_version=//p' "$CORE_ROOT/gradle.properties" | head -n1 | tr -d '\r')"
+          MC_VERSION="$(sed -n 's/^minecraft_version=//p' "$CORE_ROOT/gradle.properties" | head -n1 | tr -d '\r')"
+          NEO_VERSION="$(sed -n 's/^neo_version=//p' "$CORE_ROOT/gradle.properties" | head -n1 | tr -d '\r')"
 
           test -n "$VERSION"
           test -n "$MC_VERSION"
           test -n "$NEO_VERSION"
-          test -f core/build.gradle
-          test -d core/src/main/java
 
-          UPDATER_PROJECT="$(find seed_unpacked -type f -name 'BitvaMagovUpdater.csproj' -print -quit)"
-          test -n "$UPDATER_PROJECT"
-
+          echo "core_root=$CORE_ROOT" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "minecraft=$MC_VERSION" >> "$GITHUB_OUTPUT"
           echo "neoforge=$NEO_VERSION" >> "$GITHUB_OUTPUT"
@@ -83,10 +107,11 @@ jobs:
           echo "Core: $VERSION"
           echo "Minecraft: $MC_VERSION"
           echo "NeoForge: $NEO_VERSION"
+          echo "Core source: $CORE_ROOT"
           echo "Updater project: $UPDATER_PROJECT"
 
       - name: Build Core JAR
-        run: gradle -p core --no-daemon --stacktrace clean build
+        run: gradle -p "${{ steps.project.outputs.core_root }}" --no-daemon --stacktrace clean build
 
       - name: Build Windows x64 updater
         run: >-
@@ -104,15 +129,16 @@ jobs:
         run: |
           set -euo pipefail
           VERSION='${{ steps.project.outputs.version }}'
+          CORE_ROOT='${{ steps.project.outputs.core_root }}'
           mkdir -p dist source_for_release
 
-          JAR="core/build/libs/BitvaMagovCore-${VERSION}.jar"
+          JAR="$CORE_ROOT/build/libs/BitvaMagovCore-${VERSION}.jar"
           test -s "$JAR"
           cp "$JAR" "dist/BitvaMagovCore-${VERSION}.jar"
 
           (cd dist && sha256sum "BitvaMagovCore-${VERSION}.jar" > "BitvaMagovCore-${VERSION}.jar.sha256")
 
-          cp -a core/. source_for_release/
+          cp -a "$CORE_ROOT/." source_for_release/
           rm -rf source_for_release/.gradle source_for_release/build source_for_release/.tools
           (cd source_for_release && zip -qr "../dist/BitvaMagovCore_${VERSION}_SOURCE.zip" .)
 
