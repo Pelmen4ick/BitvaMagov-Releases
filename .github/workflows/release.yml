@@ -5,7 +5,6 @@ on:
     branches: [main]
     paths:
       - 'seed/**'
-      - '.github/workflows/release.yml'
   workflow_dispatch:
 
 permissions:
@@ -98,7 +97,7 @@ jobs:
           cp -a "$CORE_ROOT/." source_for_release/
           rm -rf source_for_release/.gradle source_for_release/build source_for_release/.tools
           (cd source_for_release && zip -qr "../dist/BitvaMagovCore_${VERSION}_SOURCE.zip" .)
-          UPDATER="$(find dist/updater -maxdepth 1 -type f -name BitvaMagovUpdater -o -name BitvaMagovUpdater.exe | head -n1)"
+          UPDATER="$(find dist/updater -maxdepth 1 -type f \\( -name BitvaMagovUpdater -o -name BitvaMagovUpdater.exe \\) | head -n1)"
           test -n "$UPDATER"
           cp "$UPDATER" dist/BitvaMagovUpdater-win-x64.exe
           cat > dist/latest.json <<JSON
