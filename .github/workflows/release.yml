@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'seed/**'
+      - '.github/workflows/release.yml'
   workflow_dispatch:
 
 permissions:
@@ -37,43 +38,59 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Unpack release seed
-        id: seed
+      - name: Extract uploaded project bundle
+        id: project
         shell: bash
         run: |
           set -euo pipefail
-          SEED="seed/BitvaMagov_GitHub_Seed_0.3.61.zip"
-          test -s "$SEED"
-          mkdir -p seed_unpacked core_unpack updater_unpack
-          unzip -q "$SEED" -d seed_unpacked
-          CORE_ZIP="$(find seed_unpacked -type f -name 'BitvaMagovCore_*_FULL_SOURCE*.zip' -print -quit)"
-          UPDATER_ZIP="$(find seed_unpacked -type f -name 'BitvaMagovUpdater-source.zip' -print -quit)"
-          test -n "$CORE_ZIP"
-          test -n "$UPDATER_ZIP"
-          unzip -q "$CORE_ZIP" -d core_unpack
-          unzip -q "$UPDATER_ZIP" -d updater_unpack
-          CORE_ROOT="$(dirname "$(find core_unpack -name gradle.properties -print -quit)")"
-          test -n "$CORE_ROOT"
-          test -f "$CORE_ROOT/build.gradle"
-          VERSION="$(sed -n 's/^mod_version=//p' "$CORE_ROOT/gradle.properties" | head -n1 | tr -d '\r')"
-          MC_VERSION="$(sed -n 's/^minecraft_version=//p' "$CORE_ROOT/gradle.properties" | head -n1 | tr -d '\r')"
-          NEO_VERSION="$(sed -n 's/^neo_version=//p' "$CORE_ROOT/gradle.properties" | head -n1 | tr -d '\r')"
+
+          mapfile -t bundles < <(find seed -maxdepth 1 -type f -name '*.zip' | sort)
+          if [ "${#bundles[@]}" -ne 1 ]; then
+            echo "Expected exactly one ZIP in seed/. Found: ${#bundles[@]}"
+            printf '%s\n' "${bundles[@]}"
+            exit 1
+          fi
+
+          mkdir -p seed_unpacked core
+          unzip -q "${bundles[0]}" -d seed_unpacked
+
+          mapfile -t core_archives < <(find seed_unpacked -type f -name 'BitvaMagovCore-*.tar.xz' | sort)
+          if [ "${#core_archives[@]}" -ne 1 ]; then
+            echo "Expected exactly one BitvaMagovCore source tar.xz. Found: ${#core_archives[@]}"
+            printf '%s\n' "${core_archives[@]}"
+            exit 1
+          fi
+          tar -xJf "${core_archives[0]}" -C core
+
+          VERSION="$(sed -n 's/^mod_version=//p' core/gradle.properties | head -n1 | tr -d '\r')"
+          MC_VERSION="$(sed -n 's/^minecraft_version=//p' core/gradle.properties | head -n1 | tr -d '\r')"
+          NEO_VERSION="$(sed -n 's/^neo_version=//p' core/gradle.properties | head -n1 | tr -d '\r')"
+
           test -n "$VERSION"
-          UPDATER_PROJECT="$(find updater_unpack -name BitvaMagovUpdater.csproj -print -quit)"
+          test -n "$MC_VERSION"
+          test -n "$NEO_VERSION"
+          test -f core/build.gradle
+          test -d core/src/main/java
+
+          UPDATER_PROJECT="$(find seed_unpacked -type f -name 'BitvaMagovUpdater.csproj' -print -quit)"
           test -n "$UPDATER_PROJECT"
-          echo "core_root=$CORE_ROOT" >> "$GITHUB_OUTPUT"
+
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "minecraft=$MC_VERSION" >> "$GITHUB_OUTPUT"
           echo "neoforge=$NEO_VERSION" >> "$GITHUB_OUTPUT"
           echo "updater_project=$UPDATER_PROJECT" >> "$GITHUB_OUTPUT"
-          echo "Found Core $VERSION / Minecraft $MC_VERSION / NeoForge $NEO_VERSION"
+
+          echo "Core: $VERSION"
+          echo "Minecraft: $MC_VERSION"
+          echo "NeoForge: $NEO_VERSION"
+          echo "Updater project: $UPDATER_PROJECT"
 
       - name: Build Core JAR
-        run: gradle -p "${{ steps.seed.outputs.core_root }}" --no-daemon --stacktrace clean build
+        run: gradle -p core --no-daemon --stacktrace clean build
 
-      - name: Build standalone Windows updater
+      - name: Build Windows x64 updater
         run: >-
-          dotnet publish "${{ steps.seed.outputs.updater_project }}"
+          dotnet publish "${{ steps.project.outputs.updater_project }}"
           --configuration Release
           --runtime win-x64
           --self-contained true
@@ -82,42 +99,46 @@ jobs:
           -p:EnableWindowsTargeting=true
           --output dist/updater
 
-      - name: Assemble release files
+      - name: Package release assets
         shell: bash
         run: |
           set -euo pipefail
-          VERSION='${{ steps.seed.outputs.version }}'
-          CORE_ROOT='${{ steps.seed.outputs.core_root }}'
+          VERSION='${{ steps.project.outputs.version }}'
           mkdir -p dist source_for_release
-          JAR="$(find "$CORE_ROOT/build/libs" -maxdepth 1 -type f -name "BitvaMagovCore-${VERSION}.jar" -print -quit)"
-          test -n "$JAR"
+
+          JAR="core/build/libs/BitvaMagovCore-${VERSION}.jar"
           test -s "$JAR"
           cp "$JAR" "dist/BitvaMagovCore-${VERSION}.jar"
+
           (cd dist && sha256sum "BitvaMagovCore-${VERSION}.jar" > "BitvaMagovCore-${VERSION}.jar.sha256")
-          cp -a "$CORE_ROOT/." source_for_release/
+
+          cp -a core/. source_for_release/
           rm -rf source_for_release/.gradle source_for_release/build source_for_release/.tools
           (cd source_for_release && zip -qr "../dist/BitvaMagovCore_${VERSION}_SOURCE.zip" .)
-          UPDATER="$(find dist/updater -maxdepth 1 -type f \\( -name BitvaMagovUpdater -o -name BitvaMagovUpdater.exe \\) | head -n1)"
-          test -n "$UPDATER"
-          cp "$UPDATER" dist/BitvaMagovUpdater-win-x64.exe
+
+          UPDATER_EXE="dist/updater/BitvaMagovUpdater.exe"
+          test -s "$UPDATER_EXE"
+          cp "$UPDATER_EXE" "dist/BitvaMagovUpdater-win-x64.exe"
+
           cat > dist/latest.json <<JSON
           {
             "version": "${VERSION}",
-            "minecraft_version": "${{ steps.seed.outputs.minecraft }}",
+            "minecraft_version": "${{ steps.project.outputs.minecraft }}",
             "loader": "NeoForge",
-            "neoforge_version": "${{ steps.seed.outputs.neoforge }}",
+            "neoforge_version": "${{ steps.project.outputs.neoforge }}",
             "jar": "BitvaMagovCore-${VERSION}.jar",
             "sha256_file": "BitvaMagovCore-${VERSION}.jar.sha256",
             "updater": "BitvaMagovUpdater-win-x64.exe",
             "repository": "${GITHUB_REPOSITORY}"
           }
           JSON
+
           ls -lh dist
 
       - name: Upload CI artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BitvaMagov-${{ steps.seed.outputs.version }}-release
+          name: BitvaMagov-${{ steps.project.outputs.version }}-release
           path: |
             dist/BitvaMagovCore-*.jar
             dist/BitvaMagovCore-*.jar.sha256
@@ -128,11 +149,12 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.seed.outputs.version }}
+          tag_name: v${{ steps.project.outputs.version }}
           target_commitish: ${{ github.sha }}
-          name: Bitva Magov v${{ steps.seed.outputs.version }}
+          name: Bitva Magov v${{ steps.project.outputs.version }}
           draft: false
           prerelease: false
           make_latest: true
